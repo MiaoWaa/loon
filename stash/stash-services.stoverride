@@ -1,0 +1,224 @@
+name: '第三方服务检测'
+desc: '独立检测 ChatGPT Web、Gemini 和 YouTube AD。可在第三方服务及节点代理信息查看。'
+version: '0.1.7'
+homepage: 'https://github.com/MiaoWaa/loon'
+
+tiles:
+  - name: mw-services-chatgpt
+    collapsed: true
+    interval: 600
+    title: 'ChatGPT Web'
+    content: '等待检测'
+    icon: 'https://fastly.jsdelivr.net/gh/StashNetworks/misc@main/collapsed-tiles/img/chatgpt.png'
+    backgroundColor: '#596373'
+  - name: mw-services-gemini
+    collapsed: true
+    interval: 600
+    title: 'Gemini'
+    content: '等待检测'
+    icon: 'https://fastly.jsdelivr.net/gh/pengyanai/misc@main/collapsed-tiles/img/gemini.png'
+    backgroundColor: '#596373'
+  - name: mw-services-youtube-premium
+    collapsed: true
+    interval: 600
+    title: 'YouTube AD'
+    content: '等待检测'
+    icon: 'https://fastly.jsdelivr.net/gh/StashNetworks/misc@main/collapsed-tiles/img/youtube.png'
+    backgroundColor: '#596373'
+
+script-providers:
+  mw-services-chatgpt:
+    payload: |-
+      // Stash detection reference: https://github.com/Owlbay/tailscale-proxy-configs/tree/main/ios/collapsed-tiles/script
+      // Based on MiaoWaa/loon scripts/chatgpt/unlock-filter.js.
+      // Detection approach credited upstream to XIAO_KOP (KOP-XIAO).
+      (() => {
+        const title = "ChatGPT Web";
+        const headers = {
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          "Accept-Language": "en-US,en;q=0.9"
+        };
+        const restrictedRegions = ["CN", "HK", "MO", "RU", "IR", "KP", "SY", "CU"];
+        const restriction = /unsupported[_-]country(?:[_-]region[_-]territory)?|OpenAI's services are not available in your country|ChatGPT is not available in your country/i;
+
+        function request(url, timeout = 5) {
+          return new Promise((resolve) => {
+            $httpClient.get({ url, headers, timeout, "auto-redirect": false, "auto-cookie": false },
+              (error, response, body) => resolve({ error, response, body: typeof body === "string" ? body : "" }));
+          });
+        }
+
+        function getHeader(response, name) {
+          const headers = response.headers || {};
+          const key = Object.keys(headers).find((key) => key.toLowerCase() === name);
+          return key ? String(headers[key]) : "";
+        }
+
+        async function explainUnknown(content, suffix) {
+          const api = await request("https://api.openai.com/compliance/cookie_requirements", 3);
+          const status = Number(api.response && api.response.status);
+          if (!api.error && [400, 403, 451].includes(status) && /\bunsupported_country(?:_region_territory)?\b/i.test(api.body)) {
+            return "API 地区受限" + suffix;
+          }
+          return content + suffix;
+        }
+
+        async function detect() {
+          const [trace, page] = await Promise.all([
+            request("https://chatgpt.com/cdn-cgi/trace"),
+            request("https://chatgpt.com/")
+          ]);
+          const regionMatch = !trace.error && trace.response && Number(trace.response.status) === 200 &&
+            trace.body.match(/(?:^|\n)loc=([A-Z]{2})(?=\r?\n|$)/);
+          const region = regionMatch && regionMatch[1] !== "XX" ? regionMatch[1] : "";
+          const suffix = region ? "（" + region + "）" : "";
+
+          if (region && restrictedRegions.includes(region)) return "地区受限" + suffix;
+          if (page.error || !page.response) {
+            return (/timeout|timed out/i.test(String(page.error || "")) ? "检测超时" : "请求失败") + suffix;
+          }
+
+          const status = Number(page.response.status);
+          const location = getHeader(page.response, "location");
+          if ([301, 302, 303, 307, 308].includes(status)) {
+            const officialLocation = /^\/(?![\/\\])|^https:\/\/(?:chatgpt\.com|auth\.openai\.com)(?=\/|\?|#|$)/i;
+            if (officialLocation.test(location) && restriction.test(location)) return "地区受限" + suffix;
+            return explainUnknown("页面跳转", suffix);
+          }
+
+          if (getHeader(page.response, "cf-mitigated").toLowerCase() === "challenge") {
+            return explainUnknown("网页验证", suffix);
+          }
+          if (restriction.test(page.body)) return "地区受限" + suffix;
+          if (region && status === 200 && /<title\b[^>]*>\s*ChatGPT\b/i.test(page.body)) {
+            return "可用" + suffix;
+          }
+          if (status === 403 || status === 451) return explainUnknown("无法判断 · HTTP " + status, suffix);
+          return status === 200 ? "无法确认" + suffix : "无法判断 · HTTP " + (status || "?") + suffix;
+        }
+
+        detect().then(
+          (content) => {
+            const backgroundColor = content.startsWith("可用") ? "#88A788" : "#596373";
+            $done({ title, content, backgroundColor });
+          },
+          () => $done({ title, content: "检测异常", backgroundColor: "#596373" })
+        );
+      })();
+
+  mw-services-gemini:
+    payload: |-
+      // Stash detection reference: https://github.com/Owlbay/tailscale-proxy-configs/tree/main/ios/collapsed-tiles/script
+      // Based on MiaoWaa/loon scripts/gemini/unlock-filter.js.
+      (() => {
+        const title = "Gemini";
+        const serviceUrl = "https://gemini.google.com/app";
+        const headers = {
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          "Accept-Language": "en-US,en;q=0.9"
+        };
+
+        function classify(error, response, body) {
+          if (error || !response) return /timeout|timed out/i.test(String(error || "")) ? "检测超时" : "请求失败";
+          const status = Number(response.status || response.statusCode);
+          if ([301, 302, 303, 307, 308].includes(status)) return "页面跳转";
+          const html = typeof body === "string" ? body.replace(/\\u0027|&#39;|&#x27;|&apos;|’/gi, "'") : "";
+          const restriction = /Gemini (?:isn't|is not|is currently not) (?:currently )?(?:supported|available) in your (?:country|region)|Gemini is not yet available in your (?:country|region)/i;
+          if (status === 451 || restriction.test(html)) return "地区受限";
+          if (status === 401 || status === 403) return "访问受限";
+          if (status >= 500) return "服务异常";
+          if (status !== 200) return "无法判断 · HTTP " + (status || "?");
+          const geminiPage = /<title\b[^>]*>[^<]*\bGemini\b/i.test(html);
+          const googleMarker = /gemini\.google\.com|google\.com|gstatic\.com/i.test(html);
+          return geminiPage && googleMarker && html.length > 1000 ? "可用" : "无法确认";
+        }
+
+        function finish(status, region) {
+          const backgroundColor = status === "可用" ? "#7E83FF" : "#596373";
+          const content = region ? status + "（" + region + "）" : status;
+          $done({ title, content, backgroundColor });
+        }
+
+        function countryCode({ error, response, body }) {
+          if (error || !response || Number(response.status || response.statusCode) !== 200) return "";
+          const match = typeof body === "string" && body.match(/(?:^|\n)loc=([A-Z]{2})(?=\r?\n|$)/);
+          return match && !["XX", "T1"].includes(match[1]) ? match[1] : "";
+        }
+
+        function request(url, timeout) {
+          return new Promise((resolve) => {
+            $httpClient.get({ url, headers, timeout, "auto-redirect": false, "auto-cookie": false },
+              (error, response, body) => resolve({ error, response, body }));
+          });
+        }
+
+        async function detect() {
+          const [page, trace] = await Promise.all([
+            request(serviceUrl, 5),
+            request("https://www.cloudflare.com/cdn-cgi/trace", 3).catch(() => ({}))
+          ]);
+          const region = countryCode(trace);
+          finish(classify(page.error, page.response, page.body), region);
+        }
+
+        detect().catch(() => finish("检测异常", ""));
+      })();
+
+  mw-services-youtube-premium:
+    payload: |-
+      // Stash detection reference: https://github.com/Owlbay/tailscale-proxy-configs/tree/main/ios/collapsed-tiles/script
+      // Based on MiaoWaa/loon scripts/youtube/premium-reverse-filter-v2.js.
+      // Detection approach credited upstream to XIAO_KOP (KOP-XIAO).
+      (() => {
+        const title = "YouTube AD";
+        const serviceUrl = "https://www.youtube.com/premium";
+        const headers = {
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          "Accept-Language": "en-US,en;q=0.9"
+        };
+
+        function classify(error, response, body) {
+          if (error || !response) return /timeout|timed out/i.test(String(error || "")) ? "检测超时" : "请求失败";
+          const status = Number(response.status || response.statusCode);
+          if ([301, 302, 303, 307, 308].includes(status)) return "页面跳转";
+          if (status !== 200) return "无法判断 · HTTP " + (status || "?");
+          const html = typeof body === "string" ? body.replace(/\\u0027|&#39;|&#x27;|&apos;|’/gi, "'") : "";
+          const restriction = /Premium (?:is not|isn't) (?:currently )?available in your (?:country|region)/i;
+          if (restriction.test(html)) return "可用";
+          const premiumTitle = /<title\b[^>]*>[^<]*YouTube Premium/i.test(html);
+          const youtubePage = /\bytInitialData\b|\bytcfg\.set\(/.test(html);
+          const premiumOffer = /\bad[\s-]free\b/i.test(html);
+          if ((premiumTitle || youtubePage) && premiumOffer) return "不可用";
+          return "无法确认";
+        }
+
+        function finish(status, region) {
+          const backgroundColor = status === "可用" ? "#FF0000" : "#596373";
+          const content = region ? status + "（" + region + "）" : status;
+          $done({ title, content, backgroundColor });
+        }
+
+        function countryCode({ error, response, body }) {
+          if (error || !response || Number(response.status || response.statusCode) !== 200) return "";
+          const match = typeof body === "string" && body.match(/(?:^|\n)loc=([A-Z]{2})(?=\r?\n|$)/);
+          return match && !["XX", "T1"].includes(match[1]) ? match[1] : "";
+        }
+
+        function request(url, timeout) {
+          return new Promise((resolve) => {
+            $httpClient.get({ url, headers, timeout, "auto-redirect": false, "auto-cookie": false },
+              (error, response, body) => resolve({ error, response, body }));
+          });
+        }
+
+        async function detect() {
+          const [page, trace] = await Promise.all([
+            request(serviceUrl, 5),
+            request("https://www.cloudflare.com/cdn-cgi/trace", 3).catch(() => ({}))
+          ]);
+          const region = countryCode(trace);
+          finish(classify(page.error, page.response, page.body), region);
+        }
+
+        detect().catch(() => finish("检测异常", ""));
+      })();
